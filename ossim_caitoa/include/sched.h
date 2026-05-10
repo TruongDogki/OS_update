@@ -10,6 +10,7 @@
 #define MAX_PRIO 140
 
 int queue_empty(void);
+int queue_empty_safe(void);
 
 void init_scheduler(void);
 void finish_scheduler(void);

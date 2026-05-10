@@ -31,7 +31,7 @@ int queue_empty(void) {
 		if(!empty(&mlq_ready_queue[prio])) 
 			return -1;
 #endif
-	return (empty(&ready_queue) && empty(&run_queue));
+	return (empty(&ready_queue) && empty(&run_queue) && empty(&running_list));
 }
 
 void init_scheduler(void) {
@@ -90,7 +90,7 @@ struct pcb_t * get_mlq_proc(void) {
 		}
 	}
 	if (proc != NULL)
-			enqueue(&running_list, proc);
+		enqueue(&running_list, proc);
 	pthread_mutex_unlock(&queue_lock);
 	return proc;	
 }
@@ -148,15 +148,17 @@ struct pcb_t * get_proc(void) {
 	 *       It worth to protect by a mechanism.
 	 * 
 	 */
-	if (!empty(&ready_queue)) {
-		proc = dequeue(&ready_queue);
-	}
-	if (proc != NULL) {
-		enqueue(&running_list, proc);
-	}
-	pthread_mutex_unlock(&queue_lock);
+    if (!empty(&ready_queue)) {
+        proc = dequeue(&ready_queue);
+    } else if (!empty(&run_queue)) {        
+        proc = dequeue(&run_queue);
+    }
+    if (proc != NULL) {
+        enqueue(&running_list, proc);
+    }
+    pthread_mutex_unlock(&queue_lock);
 
-	return proc;
+    return proc;
 }
 
 void put_proc(struct pcb_t * proc) {
@@ -171,7 +173,7 @@ void put_proc(struct pcb_t * proc) {
 	pthread_mutex_lock(&queue_lock);
 
 	purgequeue(&running_list, proc);
-	enqueue(&run_queue, proc);
+	enqueue(&ready_queue, proc);
 	pthread_mutex_unlock(&queue_lock);
 }
 

@@ -44,12 +44,14 @@ static void * timer_routine(void * args) {
 		/* Increase the time slot */
 		_time++;
 		
-		/* Let devices continue their job */
+
 		for (temp = dev_list; temp != NULL; temp = temp->next) {
-			pthread_mutex_lock(&temp->id.timer_lock);
-			temp->id.done = 0;
-			pthread_cond_signal(&temp->id.timer_cond);
-			pthread_mutex_unlock(&temp->id.timer_lock);
+			if (!temp->id.fsh) {          // only wake still-active devices
+				pthread_mutex_lock(&temp->id.timer_lock);
+				temp->id.done = 0;
+				pthread_cond_signal(&temp->id.timer_cond);
+				pthread_mutex_unlock(&temp->id.timer_lock);
+			}
 		}
 		if (fsh == event) {
 			break;

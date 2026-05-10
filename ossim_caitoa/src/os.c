@@ -15,7 +15,7 @@
 
 static int time_slot;
 static int num_cpus;
-static int done = 0;
+static volatile int done = 0;
 static struct krnl_t os;
 
 #ifdef MM_PAGING
@@ -49,59 +49,58 @@ struct cpu_args {
 
 
 static void * cpu_routine(void * args) {
-	struct timer_id_t * timer_id = ((struct cpu_args*)args)->timer_id;
-	int id = ((struct cpu_args*)args)->id;
-	/* Check for new process in ready queue */
-	int time_left = 0;
-	struct pcb_t * proc = NULL;
-	while (1) {
-		/* Check the status of current process */
-		if (proc == NULL) {
-			/* No process is running, the we load new process from
-		 	* ready queue */
-			proc = get_proc();
-			if (proc == NULL) {
-                           next_slot(timer_id);
-                           continue; /* First load failed. skip dummy load */
-                        }
-		}else if (proc->pc == proc->code->size) {
-			/* The porcess has finish it job */
-			printf("\tCPU %d: Processed %2d has finished\n",
-				id ,proc->pid);
-			free(proc);
-			proc = get_proc();
-			time_left = 0;
-		}else if (time_left == 0) {
-			/* The process has done its job in current time slot */
-			printf("\tCPU %d: Put process %2d to run queue\n",
-				id, proc->pid);
-			put_proc(proc);
-			proc = get_proc();
-		}
-		
-		/* Recheck process status after loading new process */
-		if (proc == NULL && done) {
-			/* No process to run, exit */
-			printf("\tCPU %d stopped\n", id);
-			break;
-		}else if (proc == NULL) {
-			/* There may be new processes to run in
-			 * next time slots, just skip current slot */
-			next_slot(timer_id);
-			continue;
-		}else if (time_left == 0) {
-			printf("\tCPU %d: Dispatched process %2d\n",
-				id, proc->pid);
-			time_left = time_slot;
-		}
-		
-		/* Run current process */
-		run(proc);
-		time_left--;
-		next_slot(timer_id);
-	}
-	detach_event(timer_id);
-	pthread_exit(NULL);
+    struct timer_id_t * timer_id = ((struct cpu_args*)args)->timer_id;
+    int id = ((struct cpu_args*)args)->id;
+    int time_left = 0;
+    struct pcb_t * proc = NULL;
+    int just_finished = 0;
+
+    while (1) {
+        if (proc == NULL) {
+            proc = get_proc();
+        } else if (proc->pc == proc->code->size) {
+            printf("\tCPU %d: Processed %2d has finished\n", id, proc->pid);
+            free(proc);
+            proc = get_proc();
+            time_left = 0;
+            just_finished = 1;
+        } else if (time_left == 0) {
+            printf("\tCPU %d: Put process %2d to run queue\n", id, proc->pid);
+            put_proc(proc);
+            proc = get_proc();
+        }
+
+        if (proc == NULL) {
+            if (done) {
+                proc = get_proc();   /* final drain */
+                if (proc == NULL) {
+                    printf("\tCPU %d stopped\n", id);
+                    break;
+                }
+            } else {
+                if (!just_finished) {
+                    next_slot(timer_id);
+                }
+                just_finished = 0;
+                continue;
+            }
+        }
+
+        just_finished = 0;
+
+        if (time_left == 0) {
+            printf("\tCPU %d: Dispatched process %2d\n", id, proc->pid);
+            time_left = time_slot;
+        }
+
+        run(proc);
+        time_left--;
+        next_slot(timer_id);
+    }
+
+    detach_event(timer_id);
+    pthread_exit(NULL);
+    return NULL;
 }
 
 static void * ld_routine(void * args) {
@@ -124,10 +123,10 @@ static void * ld_routine(void * args) {
 
 	for (i = 0; i < PAGING64_MAX_PGN; i++)
 	{
-	   os.krnl_pgd[i] = (addr_t)&os.krnl_p4d;
-	   os.krnl_p4d[i] = (addr_t)&os.krnl_pud;
-	   os.krnl_pud[i] = (addr_t)&os.krnl_pmd;
-	   os.krnl_pmd[i] = (addr_t)&os.krnl_pt;
+	   os.krnl_pgd[i] = (addr_t)os.krnl_p4d;
+	   os.krnl_p4d[i] = (addr_t)os.krnl_pud;
+	   os.krnl_pud[i] = (addr_t)os.krnl_pmd;
+	   os.krnl_pmd[i] = (addr_t)os.krnl_pt;
 	   os.krnl_pt[i] = 0;
 	}
 #else
@@ -135,89 +134,107 @@ static void * ld_routine(void * args) {
 #endif
 	i=0;
 	printf("ld_routine\n");
-	while (i < num_processes) {
-		struct pcb_t * proc = load(ld_processes.path[i]);
-		struct krnl_t * krnl = proc->krnl = &os;	
+while (i < num_processes) {
+    struct pcb_t * proc = load(ld_processes.path[i]);
+    if (proc == NULL) {
+        printf("FATAL ERROR: Could not load process file at: '%s'\n", ld_processes.path[i]);
+        exit(1); 
+    }
+    struct krnl_t * krnl = proc->krnl = &os;	
 
 #ifdef MLQ_SCHED
-		proc->prio = ld_processes.prio[i];
+    proc->prio = ld_processes.prio[i];   // ← use config priority
 #endif
-		while (current_time() < ld_processes.start_time[i]) {
-			next_slot(timer_id);
-		}
+    while (current_time() < ld_processes.start_time[i]) {
+        next_slot(timer_id);
+    }
 #ifdef MM_PAGING
-		krnl->mm = malloc(sizeof(struct mm_struct));
-		init_mm(krnl->mm, proc);
-		krnl->mram = mram;
-		krnl->mswp = mswp;
-		krnl->active_mswp = active_mswp;
+    krnl->mm = malloc(sizeof(struct mm_struct));
+    init_mm(krnl->mm, proc);
+    krnl->mram = mram;
+    krnl->mswp = mswp;
+    krnl->active_mswp = active_mswp;
 #endif
-		printf("\tLoaded a process at %s, PID: %d PRIO: %ld\n",
-			ld_processes.path[i], proc->pid, ld_processes.prio[i]);
-		add_proc(proc);
-		free(ld_processes.path[i]);
-		i++;
-		next_slot(timer_id);
-	}
-	free(ld_processes.path);
-	free(ld_processes.start_time);
-	done = 1;
-	detach_event(timer_id);
-	pthread_exit(NULL);
+
+    // ← printf BEFORE free and increment
+    printf("\tLoaded a process at %s, PID: %d PRIO: %d\n",
+        ld_processes.path[i], proc->pid, proc->prio);
+    add_proc(proc);
+    proc = NULL;
+    free(ld_processes.path[i]);
+    i++;
+
+    if (i == num_processes) {
+        done = 1;
+    }
+    next_slot(timer_id);
+}
+free(ld_processes.path);
+free(ld_processes.start_time);
+#ifdef MLQ_SCHED
+free(ld_processes.prio);
+#endif
+detach_event(timer_id);
+pthread_exit(NULL);
 }
 
 static void read_config(const char * path) {
-	FILE * file;
-	if ((file = fopen(path, "r")) == NULL) {
-		printf("Cannot find configure file at %s\n", path);
-		exit(1);
-	}
-	fscanf(file, "%d %d %d\n", &time_slot, &num_cpus, &num_processes);
-	ld_processes.path = (char**)malloc(sizeof(char*) * num_processes);
-	ld_processes.start_time = (unsigned long*)
-		malloc(sizeof(unsigned long) * num_processes);
+    FILE * file;
+    if ((file = fopen(path, "r")) == NULL) {
+        printf("Cannot find configure file at %s\n", path);
+        exit(1);
+    }
+
+    char header[100];
+    fgets(header, sizeof(header), file);
+    sscanf(header, "%d %d %d", &time_slot, &num_cpus, &num_processes);
+
+    ld_processes.path = (char**)malloc(sizeof(char*) * num_processes);
+    ld_processes.start_time = (unsigned long*)
+        malloc(sizeof(unsigned long) * num_processes);
+
 #ifdef MM_PAGING
-	int sit;
+    int sit;
 #ifdef MM_FIXED_MEMSZ
-	/* We provide here a back compatible with legacy OS simulatiom config file
-         * In which, it have no addition config line for Mema, keep only one line
-	 * for legacy info 
-         *  [time slice] [N = Number of CPU] [M = Number of Processes to be run]
-         */
-        memramsz  =  0x100000000;
-        memswpsz[0] = 0x1000000;
-	for(sit = 1; sit < PAGING_MAX_MMSWP; sit++)
-		memswpsz[sit] = 0;
+    memramsz  =  0x100000;
+    memswpsz[0] = 0x100000;
+    for(sit = 1; sit < PAGING_MAX_MMSWP; sit++)
+        memswpsz[sit] = 0;
 #else
-	/* Read input config of memory size: MEMRAM and upto 4 MEMSWP (mem swap)
-	 * Format: (size=0 result non-used memswap, must have RAM and at least 1 SWAP)
-	 *        MEM_RAM_SZ MEM_SWP0_SZ MEM_SWP1_SZ MEM_SWP2_SZ MEM_SWP3_SZ
-	*/
-	fscanf(file, FORMAT_ARG "\n", &memramsz);
-	for(sit = 0; sit < PAGING_MAX_MMSWP; sit++)
-		fscanf(file, FORMAT_ARG, &(memswpsz[sit])); 
-
-       fscanf(file, "\n"); /* Final character */
+    fscanf(file, FORMAT_ARG "\n", &memramsz);
+    for(sit = 0; sit < PAGING_MAX_MMSWP; sit++)
+        fscanf(file, FORMAT_ARG, &(memswpsz[sit]));
+    fscanf(file, "\n");
 #endif
 #endif
 
 #ifdef MLQ_SCHED
-	ld_processes.prio = (unsigned long*)
-		malloc(sizeof(unsigned long) * num_processes);
+    ld_processes.prio = (unsigned long*)
+        malloc(sizeof(unsigned long) * num_processes);
 #endif
-	int i;
-	for (i = 0; i < num_processes; i++) {
-		ld_processes.path[i] = (char*)malloc(sizeof(char) * 100);
-		ld_processes.path[i][0] = '\0';
-		strcat(ld_processes.path[i], "input/proc/");
-		char proc[100];
+
+    int i;
+    for (i = 0; i < num_processes; i++) {
+        ld_processes.path[i] = (char*)malloc(sizeof(char) * 100);
+        ld_processes.path[i][0] = '\0';
+        strcat(ld_processes.path[i], "input/proc/");
+        char proc[100];
+        proc[0] = '\0';
 #ifdef MLQ_SCHED
-		fscanf(file, "%lu %s %lu\n", &ld_processes.start_time[i], proc, &ld_processes.prio[i]);
+        fscanf(file, "%lu %s %lu",
+            &ld_processes.start_time[i],
+            proc,
+            &ld_processes.prio[i]);
 #else
-		fscanf(file, "%lu %s\n", &ld_processes.start_time[i], proc);
+        unsigned long dummy_prio;
+        fscanf(file, "%lu %s %lu",
+            &ld_processes.start_time[i],
+            proc,
+            &dummy_prio);
 #endif
-		strcat(ld_processes.path[i], proc);
-	}
+        strcat(ld_processes.path[i], proc);
+    }
+    fclose(file);
 }
 
 int main(int argc, char * argv[]) {
